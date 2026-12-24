@@ -167,54 +167,82 @@ function render() {
 
   // 悬停 / 手指按下时先拉第一篇第一页，点开即显示
   $('#main').querySelectorAll('.card').forEach(btn => {
-    const warm = () => { const im = new Image(); im.src = `pages/${btn.dataset.id}/1.webp`; };
+    const warm = () => { const im = new Image(); im.src = pageUrl(btn.dataset.id, 1); };
     btn.addEventListener('pointerenter', warm, { once: true });
     btn.addEventListener('touchstart', warm, { once: true, passive: true });
   });
 }
 
 /* ---------------- 论文阅读器 ----------------
-   论文不上传 PDF：每篇在前端按页加载 pages/<编号>/<页码>.webp */
+   论文不上传 PDF：每篇在前端按页加载：
+   现代浏览器走 avif/<编号>/<页码>.avif（体积小 40%），
+   不支持 AVIF 的设备自动回退 pages/<编号>/<页码>.webp */
 let seq = 0, io = null, total = 1;
+
+// AVIF 支持探测（一个 1x1 小图，不占流量）
+let AVIF_OK = false;
+(function () {
+  const im = new Image();
+  im.onload = () => { AVIF_OK = true; };
+  im.src = 'assets/probe.avif';
+})();
+
+function pageUrl(id, n) {
+  return AVIF_OK ? `avif/${id}/${n}.avif` : `pages/${id}/${n}.webp`;
+}
 
 function loadPage(el) {
   if (el.dataset.done) return;
   el.dataset.done = '1';
   const src = el.dataset.src;
+  const fb = el.dataset.fb;
   const lq = el.dataset.lqip;
   // 低清占位铺在图片之上（CSS blur + 淡出），原图到了才消失
   if (lq && !el.style.getPropertyValue('--lq')) el.style.setProperty('--lq', `url("${lq}")`);
-  // 第 1 页要拿真实尺寸统一整篇比例；其余页比例已知，直接挂图，少一次解码
-  if (el.dataset.n !== '1') {
-    const im = new Image();
-    im.onload = () => { el.style.backgroundImage = `url("${src}")`; el.classList.add('ok'); };
-    im.src = src;
-    return;
-  }
-  const probe = new Image();
-  probe.onload = () => {
-    const ratio = probe.naturalWidth + '/' + probe.naturalHeight;
-    $('#view').querySelectorAll('.pg').forEach(x => { x.style.aspectRatio = ratio; });
-    el.style.aspectRatio = ratio;
+  const first = el.dataset.n === '1';
+  const im = new Image();
+  if (first && 'fetchPriority' in im) im.fetchPriority = 'high';
+  im.onload = () => {
+    // 第 1 页拿真实尺寸统一整篇比例；其余页比例已知
+    if (first) {
+      const ratio = im.naturalWidth + '/' + im.naturalHeight;
+      $('#view').querySelectorAll('.pg').forEach(x => { x.style.aspectRatio = ratio; });
+      el.style.aspectRatio = ratio;
+    }
     el.style.backgroundImage = `url("${src}")`;
     el.classList.add('ok');
   };
-  probe.onerror = () => {
-    el.classList.add('ok');
-    el.style.background = '#f3f4f8';
-    el.innerHTML = `<p class="vmsg">第 ${el.dataset.n} 页加载失败</p>`;
+  im.onerror = () => {
+    // AVIF 不被支持 / 请求失败 → 先退 webp，再重试一次原图，最后给可点重试的提示
+    if (fb && !el.dataset.fbTried) { el.dataset.fbTried = '1'; im.src = fb; return; }
+    if (!el.dataset.retried) { el.dataset.retried = '1'; setTimeout(() => { im.src = src + '?r=' + Date.now(); }, 1000); return; }
+    showErr(el);
   };
-  probe.src = src;
+  im.src = src;
 }
 
-function showDoc(title, comp, urls, poster, lqipBase) {
+function showErr(el) {
+  el.classList.add('ok');
+  el.innerHTML = `<button class="pg-retry" type="button">第 ${el.dataset.n} 页加载失败<br><small>点此重试</small></button>`;
+  el.querySelector('.pg-retry').onclick = e => {
+    e.stopPropagation();
+    el.innerHTML = '';
+    el.classList.remove('ok');
+    el.dataset.done = '';
+    el.dataset.retried = '';
+    el.dataset.fbTried = '';
+    loadPage(el);
+  };
+}
+
+function showDoc(title, comp, urls, poster, lqipBase, fbBase) {
   const my = ++seq;
   const v = $('#view');
   $('#reader').style.setProperty('--c', comp ? `var(--${comp})` : 'var(--brand1)');
   $('#rt').textContent = title;
   total = urls.length;
   $('#pageno').textContent = '1 / ' + total;
-  v.innerHTML = urls.map((u, i) => `<div class="pg" data-n="${i + 1}" data-src="${esc(u)}"${lqipBase ? ` data-lqip="${esc(lqipBase)}/${i + 1}.webp"` : ''}></div>`).join('');
+  v.innerHTML = urls.map((u, i) => `<div class="pg" data-n="${i + 1}" data-src="${esc(u)}"${lqipBase ? ` data-lqip="${esc(lqipBase)}/${i + 1}.webp"` : ''}${fbBase ? ` data-fb="${esc(fbBase)}/${i + 1}.webp"` : ''}></div>`).join('');
   $('#reader').hidden = false;
   document.body.style.overflow = 'hidden';
   v.scrollTop = 0;
@@ -233,10 +261,12 @@ function showDoc(title, comp, urls, poster, lqipBase) {
 function open(id) {
   const p = PAPERS.find(x => x.id === id);
   if (!p) return close();
+  const useAvif = AVIF_OK;
   showDoc(p.title, p.comp,
-    Array.from({ length: p.pages }, (_, i) => `pages/${p.id}/${i + 1}.webp`),
+    Array.from({ length: p.pages }, (_, i) => useAvif ? `avif/${p.id}/${i + 1}.avif` : `pages/${p.id}/${i + 1}.webp`),
     `thumbs/${p.id}.jpg`,
-    `lqip/${p.id}`);
+    `lqip/${p.id}`,
+    useAvif ? `pages/${p.id}` : undefined);
 }
 
 function close() {
