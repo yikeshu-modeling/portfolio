@@ -156,8 +156,11 @@ function render() {
         const idx = i++;
         // 首屏前 4 张立即加载（第一张高优先级），其余懒加载
         const imgAttr = idx === 0 ? ' fetchpriority="high"' : (idx < 4 ? '' : ' loading="lazy"');
+        // 封面直接复用高清第一页：点开阅读器时命中缓存，不用再下载一次
+        const cover = AVIF_OK ? `avif/${p.id}/1.avif` : `thumbs/${p.id}.jpg`;
+        const fbAttr = AVIF_OK ? ` onerror="this.onerror=null;this.src='thumbs/${p.id}.jpg'"` : '';
         return `<button class="card" data-id="${p.id}" style="--i:${idx}">
-        <div class="cover"><img src="thumbs/${p.id}.jpg" alt=""${imgAttr}>${p.letter ? `<span class="tag">${esc(p.letter)}</span>` : ''}${p.award ? `<span class="aw" data-lv="${lvOf(p.award)}">${esc(p.award)}</span>` : ''}</div>
+        <div class="cover"><img src="${cover}" alt="${esc(p.title)}" decoding="async"${imgAttr}${fbAttr}>${p.letter ? `<span class="tag">${esc(p.letter)}</span>` : ''}${p.award ? `<span class="aw" data-lv="${lvOf(p.award)}">${esc(p.award)}</span>` : ''}</div>
         <p>${esc(p.title)}<small>${esc(p.year ? p.year + ' 年' : '')}</small></p>
       </button>`;
       }).join('')}</div>` : `<p class="none">暂无作品</p>`}
@@ -177,45 +180,94 @@ function render() {
    论文不上传 PDF：每篇在前端按页加载：
    现代浏览器走 avif/<编号>/<页码>.avif（体积小 40%），
    不支持 AVIF 的设备自动回退 pages/<编号>/<页码>.webp */
-let seq = 0, io = null, total = 1;
+let seq = 0, io = null, ioLq = null, total = 1;
+const timers = new Set(), imgs = new Set();
+let rendered = false, curPage = 1, lastTop = 0;
 
-// AVIF 支持探测（一个 1x1 小图，不占流量）
-let AVIF_OK = false;
-(function () {
+// AVIF 探测：有上次结果就用 localStorage；没有就用内嵌 data URI 探测（不发网络请求）
+const AVIF_PROBE = 'data:image/avif;base64,AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADrbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAETAAAAIQAAAChpaW5mAAAAAAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAABqaXBycAAAAEtpcGNvAAAAFGlzcGUAAAAAAAAAAQAAAAEAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBAAwAAAAAE2NvbHJuY2x4AAEADQAGgAAAABdpcG1hAAAAAAAAAAEAAQQBAoMEAAAAKW1kYXQSAAoIGAAGiAhoNCAyExlHh4Yhh5555oAAAJBAyRxgimo=';
+let AVIF_OK = store.get('avif') !== '0';
+const avifReady = new Promise(resolve => {
+  const cached = store.get('avif');
+  if (cached === '1' || cached === '0') { AVIF_OK = cached === '1'; return resolve(); }
   const im = new Image();
-  im.onload = () => { AVIF_OK = true; };
-  im.src = 'assets/probe.avif';
-})();
+  const done = ok => { AVIF_OK = ok; store.set('avif', ok ? '1' : '0'); resolve(); };
+  im.onload = () => done(true);
+  im.onerror = () => done(false);
+  im.src = AVIF_PROBE;
+  setTimeout(resolve, 800);          // 兜底：绝不卡住首屏
+});
 
 function pageUrl(id, n) {
   return AVIF_OK ? `avif/${id}/${n}.avif` : `pages/${id}/${n}.webp`;
 }
 
+function clearTimers() { timers.forEach(t => clearTimeout(t)); timers.clear(); }
+function killImgs() {
+  imgs.forEach(im => { try { im.onload = null; im.onerror = null; im.src = ''; } catch (e) {} });
+  imgs.clear();
+}
+
+// 低清占位只铺图（不请求高清），给「前方 4–6 页」提前铺底
+function warmLq(el) {
+  if (el.style.getPropertyValue('--lq')) return;
+  const lq = el.dataset.lqip;
+  if (lq) el.style.setProperty('--lq', `url("${lq}")`);
+}
+
 function loadPage(el) {
   if (el.dataset.done) return;
   el.dataset.done = '1';
+  const my = seq;
   const src = el.dataset.src;
   const fb = el.dataset.fb;
   const lq = el.dataset.lqip;
-  // 低清占位铺在图片之上（CSS blur + 淡出），原图到了才消失
-  if (lq && !el.style.getPropertyValue('--lq')) el.style.setProperty('--lq', `url("${lq}")`);
   const first = el.dataset.n === '1';
   const im = new Image();
+  imgs.add(im);
   if (first && 'fetchPriority' in im) im.fetchPriority = 'high';
+  let cur = src;
+  const t0 = performance.now();
+  // 低清占位晚 50ms 再铺：命中缓存时原图先到，连占位请求都省了
+  let lqTimer = 0;
+  if (lq && !el.style.getPropertyValue('--lq')) {
+    lqTimer = setTimeout(() => {
+      if (my !== seq || el.classList.contains('ok')) return;
+      el.style.setProperty('--lq', `url("${lq}")`);
+    }, 50);
+    timers.add(lqTimer);
+  }
   im.onload = () => {
+    if (my !== seq) return;
+    imgs.delete(im);
+    if (lqTimer) clearTimeout(lqTimer);
     // 第 1 页拿真实尺寸统一整篇比例；其余页比例已知
     if (first) {
       const ratio = im.naturalWidth + '/' + im.naturalHeight;
       $('#view').querySelectorAll('.pg').forEach(x => { x.style.aspectRatio = ratio; });
       el.style.aspectRatio = ratio;
     }
-    el.style.backgroundImage = `url("${src}")`;
+    el.style.backgroundImage = `url("${cur}")`;   // 用实际加载成功的地址（回退后也正确）
     el.classList.add('ok');
+    // 极快加载（多半是缓存命中）→ 直接显示，不做渐变
+    if (performance.now() - t0 < 120) el.classList.add('inst');
+    // 原图显示后释放低清层，省内存
+    timers.add(setTimeout(() => { if (my === seq) el.style.removeProperty('--lq'); }, 400));
   };
   im.onerror = () => {
+    if (my !== seq) return;
     // AVIF 不被支持 / 请求失败 → 先退 webp，再重试一次原图，最后给可点重试的提示
-    if (fb && !el.dataset.fbTried) { el.dataset.fbTried = '1'; im.src = fb; return; }
-    if (!el.dataset.retried) { el.dataset.retried = '1'; setTimeout(() => { im.src = src + '?r=' + Date.now(); }, 1000); return; }
+    if (fb && !el.dataset.fbTried) { el.dataset.fbTried = '1'; cur = fb; im.src = fb; return; }
+    if (!el.dataset.retried) {
+      el.dataset.retried = '1';
+      timers.add(setTimeout(() => {
+        if (my !== seq) return;
+        cur = src + '?r=' + Date.now();
+        im.src = cur;
+      }, 1000));
+      return;
+    }
+    imgs.delete(im);
     showErr(el);
   };
   im.src = src;
@@ -236,7 +288,9 @@ function showErr(el) {
 }
 
 function showDoc(title, comp, urls, poster, lqipBase, fbBase) {
+  clearTimers(); killImgs();
   const my = ++seq;
+  curPage = 1; lastTop = 0;
   const v = $('#view');
   $('#reader').style.setProperty('--c', comp ? `var(--${comp})` : 'var(--brand1)');
   $('#rt').textContent = title;
@@ -248,13 +302,17 @@ function showDoc(title, comp, urls, poster, lqipBase, fbBase) {
   v.scrollTop = 0;
   document.title = title + ' · ' + (T.标题 || '数学建模作品集');
   const pgs = v.querySelectorAll('.pg');
-  // 第一页用已缓存的封面当占位，比低清图更清楚
+  // 第一页用已缓存的封面当占位（AVIF 模式下就是同一张高清图）
   if (poster && pgs[0]) {
     pgs[0].style.setProperty('--lq', `url("${poster}")`);
   }
-  if (io) io.disconnect();
-  io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting && my === seq) loadPage(e.target); }), { root: v, rootMargin: '600px 0px' });
-  pgs.forEach(el => io.observe(el));
+  if (io) { io.disconnect(); io = null; }
+  if (ioLq) { ioLq.disconnect(); ioLq = null; }
+  // 高清图：只提前 ~半屏，细节由滚动方向预取补上
+  io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting && my === seq) loadPage(e.target); }), { root: v, rootMargin: '500px 0px' });
+  // 低清图：提前 4000px（约 4–6 页）铺底，快速滑动也不空屏
+  ioLq = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting && my === seq) warmLq(e.target); }), { root: v, rootMargin: '4000px 0px' });
+  pgs.forEach(el => { io.observe(el); ioLq.observe(el); });
   loadPage(pgs[0]);
 }
 
@@ -264,21 +322,24 @@ function open(id) {
   const useAvif = AVIF_OK;
   showDoc(p.title, p.comp,
     Array.from({ length: p.pages }, (_, i) => useAvif ? `avif/${p.id}/${i + 1}.avif` : `pages/${p.id}/${i + 1}.webp`),
-    `thumbs/${p.id}.jpg`,
+    useAvif ? `avif/${p.id}/1.avif` : `thumbs/${p.id}.jpg`,
     `lqip/${p.id}`,
     useAvif ? `pages/${p.id}` : undefined);
 }
 
 function close() {
   seq++;
+  clearTimers(); killImgs();
   if (io) { io.disconnect(); io = null; }
+  if (ioLq) { ioLq.disconnect(); ioLq = null; }
   $('#reader').hidden = true;
   $('#view').innerHTML = '';
   document.body.style.overflow = '';
   document.title = T.标题 || '数学建模作品集';
 }
 
-/* 阅读进度 / 页码 */
+/* 阅读进度 / 页码 + 按方向预取
+   页码从当前页附近开始判断，不再每帧遍历全部页面 */
 let ticking = false;
 $('#view').addEventListener('scroll', () => {
   if (ticking) return;
@@ -288,9 +349,21 @@ $('#view').addEventListener('scroll', () => {
     const v = $('#view'), kids = v.querySelectorAll('.pg');
     if (!kids.length) return;
     const vTop = v.getBoundingClientRect().top;
-    let cur = 1;
-    for (const el of kids) { if (el.getBoundingClientRect().top - vTop <= 80) cur = +el.dataset.n; else break; }
-    $('#pageno').textContent = cur + ' / ' + total;
+    let cur = Math.min(Math.max(curPage, 1), kids.length);
+    while (cur < kids.length && kids[cur].getBoundingClientRect().top - vTop <= 80) cur++;
+    while (cur > 1 && kids[cur - 2].getBoundingClientRect().top - vTop > 80) cur--;
+    if (cur !== curPage) {
+      curPage = cur;
+      $('#pageno').textContent = cur + ' / ' + total;
+    }
+    // 向下读 → 预取后 1–2 页；向上回看 → 预取前 1–2 页
+    const top = v.scrollTop;
+    if (top !== lastTop) {
+      const down = top > lastTop;
+      lastTop = top;
+      const want = down ? [cur + 1, cur + 2] : [cur - 1, cur - 2];
+      want.forEach(p => { if (p >= 1 && p <= kids.length) loadPage(kids[p - 1]); });
+    }
   });
 }, { passive: true });
 
@@ -338,7 +411,8 @@ const WX = String(T.微信号 || '').trim();
 $('#wxid').textContent = WX;
 $('#contact').onclick = () => {
   const im = $('#modal img');
-  if (im.dataset.fresh != null) { im.src = 'contact.jpg?v=' + Date.now(); delete im.dataset.fresh; }
+  // 第一次点开才加载二维码（首页不请求），版本号稳定、加载过就复用
+  if (!im.getAttribute('src')) im.src = withV('contact.jpg');
   $('#modal').hidden = false;
 };
 
@@ -382,8 +456,15 @@ function route() {
   let v = 'list';
   if (id === 'feedback' && (FB.图片 || []).length) v = 'feedback';
   else if (id === 'calendar' && window.CALENDAR) v = 'calendar';
-  if (v !== view) { view = v; nav(); render(); scrollTo(0, 0); }
+  if (v !== view || !rendered) { view = v; rendered = true; nav(); render(); scrollTo(0, 0); }
 }
 addEventListener('hashchange', route);
 
-nav(); render(); route();
+/* 启动：先等 AVIF 探测结果（有缓存时是同步的），再决定首页封面用 AVIF 还是 JPG。
+   如果打开的是单篇论文直达链接，就不先渲染首页，避免白下一批封面 */
+nav();
+avifReady.then(() => {
+  const id0 = location.hash.slice(1);
+  if (/^p\d+$/.test(id0) && PAPERS.some(p => p.id === id0)) open(id0);
+  else route();
+});
