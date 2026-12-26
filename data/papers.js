@@ -27,5 +27,5 @@ window.PAPERS = [
   { 编号: 'p16', 赛事: 'mama', 年份: 2026, 题号: 'B', 题目: '多源数据驱动的吉隆泥石流致灾特征识别、触发预报与链式演化仿真', 奖项: '晋级复赛', 关键词: '多源数据 泥石流预警 触发临界 保形预测 含沙浅水模型', 页数: 35 },
   { 编号: 'p17', 赛事: 'mama', 年份: 2026, 题号: 'B', 题目: '吉隆冰崩—泥石流链式灾害的时空预警与动力学仿真', 奖项: '晋级复赛', 关键词: '冰崩—泥石流 多源数据 动态触发 生存分析 有限体积仿真', 页数: 33 },
   { 编号: 'p18', 赛事: 'mama', 年份: 2026, 题号: 'B', 题目: '高寒山区泥石流触发评估、时空预报与动力仿真', 奖项: '晋级复赛', 关键词: '正样本—未标注学习 离散时间生存模型 保形预测 两相浅水动力学', 页数: 35 },
-  { 编号: 'p19', 赛事: 'xiaosai', 年份: 2026, 题号: '', 题目: 'From Golden Ginkgo to Crimson Maple: Forecasting Peak Fall Foliage in Kansai', 奖项: '', 关键词: 'Fall Foliage Prediction Multi-Species Viewing Utility Rolling-Origin Validation Prediction Intervals Residual Drift', 页数: 24 },
+  { 编号: 'p19', 赛事: 'xiaosai', 年份: 2026, 题号: '', 题目: 'From Golden Ginkgo to Crimson Maple: Forecasting Peak Fall Foliage in Kansai', 奖项: '', 关键词: 'Fall Foliage Prediction Multi-Species Viewing Utility Rolling-Origin Validation Prediction Intervals Residual Drift', 页数: 25 },
 ];
