@@ -141,7 +141,24 @@ function renderCalendar() {
 /* 奖项等级 → 角标配色（金/银/铜） */
 const lvOf = a => /[一特OF]/.test(a) ? 1 : /[二M]/.test(a) ? 2 : /三/.test(a) ? 3 : 0;
 
+/* 首页封面：只有前 4 张立即加载，其余用 IntersectionObserver 精确控制（提前 300px 才加载）
+   浏览器原生 loading="lazy" 在手机视口下会把 19 张全拉下来（实测 2.1MB） */
+let covIo = null;
+function coverLazy() {
+  const imgs = [...document.querySelectorAll('.cover img[data-src]')];
+  if (!imgs.length) return;
+  covIo = new IntersectionObserver(es => es.forEach(e => {
+    if (!e.isIntersecting) return;
+    const im = e.target;
+    covIo.unobserve(im);
+    const s = im.dataset.src;
+    if (s) { im.removeAttribute('data-src'); im.src = s; }
+  }), { rootMargin: '300px 0px' });
+  imgs.forEach(im => covIo.observe(im));
+}
+
 function render() {
+  if (covIo) { covIo.disconnect(); covIo = null; }
   if (view === 'feedback') return renderFeedback();
   if (view === 'calendar') return renderCalendar();
   let h = '', i = 0;
@@ -154,23 +171,33 @@ function render() {
       <div class="zone-head"><i></i><h2>${esc(n)}</h2></div>
       ${ps.length ? `<div class="grid">${ps.map(p => {
         const idx = i++;
-        // 首屏前 4 张立即加载（第一张高优先级），其余懒加载
-        const imgAttr = idx === 0 ? ' fetchpriority="high"' : (idx < 4 ? '' : ' loading="lazy"');
         // 封面直接复用高清第一页：点开阅读器时命中缓存，不用再下载一次
         const cover = AVIF_OK ? `avif/${p.id}/1.avif` : `thumbs/${p.id}.jpg`;
         const fbAttr = AVIF_OK ? ` onerror="this.onerror=null;this.src='thumbs/${p.id}.jpg'"` : '';
+        // 前 4 张立即加载（第一张高优先级），其余 data-src 交给 IntersectionObserver
+        const early = idx < 4;
+        const imgAttr = (early ? ` src="${cover}"` : ` data-src="${cover}"`) + (idx === 0 ? ' fetchpriority="high"' : '');
         return `<button class="card" data-id="${p.id}" style="--i:${idx}">
-        <div class="cover"><img src="${cover}" alt="${esc(p.title)}" decoding="async"${imgAttr}${fbAttr}>${p.letter ? `<span class="tag">${esc(p.letter)}</span>` : ''}${p.award ? `<span class="aw" data-lv="${lvOf(p.award)}">${esc(p.award)}</span>` : ''}</div>
+        <div class="cover"><img${imgAttr} alt="${esc(p.title)}" decoding="async"${fbAttr}>${p.letter ? `<span class="tag">${esc(p.letter)}</span>` : ''}${p.award ? `<span class="aw" data-lv="${lvOf(p.award)}">${esc(p.award)}</span>` : ''}</div>
         <p>${esc(p.title)}<small>${esc(p.year ? p.year + ' 年' : '')}</small></p>
       </button>`;
       }).join('')}</div>` : `<p class="none">暂无作品</p>`}
     </section>`;
   }
   $('#main').innerHTML = h || `<p class="none">暂无作品</p>`;
+  coverLazy();
 
-  // 悬停 / 手指按下时先拉第一篇第一页，点开即显示
+  // 悬停 / 手指按下时提前拉起该篇封面（同一张高清第一页），点开即命中缓存
   $('#main').querySelectorAll('.card').forEach(btn => {
-    const warm = () => { const im = new Image(); im.src = pageUrl(btn.dataset.id, 1); };
+    const warm = () => {
+      const img = btn.querySelector('.cover img');
+      if (img && img.dataset.src) {
+        if (covIo) covIo.unobserve(img);
+        const s = img.dataset.src;
+        img.removeAttribute('data-src');
+        img.src = s;
+      }
+    };
     btn.addEventListener('pointerenter', warm, { once: true });
     btn.addEventListener('touchstart', warm, { once: true, passive: true });
   });
@@ -181,7 +208,7 @@ function render() {
    现代浏览器走 avif/<编号>/<页码>.avif（体积小 40%），
    不支持 AVIF 的设备自动回退 pages/<编号>/<页码>.webp */
 let seq = 0, io = null, ioLq = null, total = 1;
-const timers = new Set(), imgs = new Set();
+const timers = new Set();
 let rendered = false, curPage = 1, lastTop = 0;
 
 // AVIF 探测：有上次结果就用 localStorage；没有就用内嵌 data URI 探测（不发网络请求）
@@ -202,29 +229,73 @@ function pageUrl(id, n) {
   return AVIF_OK ? `avif/${id}/${n}.avif` : `pages/${id}/${n}.webp`;
 }
 
+// ⚠️ CSS 变量里的相对 url() 会按*外部样式表*（assets/site.css）的地址解析，
+// 会变成 assets/lqip/... → 404。写进 --lq 的地址必须转成绝对 URI。
+const cssUrl = u => `url("${new URL(u, document.baseURI).href}")`;
+
 function clearTimers() { timers.forEach(t => clearTimeout(t)); timers.clear(); }
 function killImgs() {
-  imgs.forEach(im => { try { im.onload = null; im.onerror = null; im.src = ''; } catch (e) {} });
-  imgs.clear();
+  qWait.clear();
+  active.forEach(im => { try { im.onload = null; im.onerror = null; im.src = ''; } catch (e) {} });
+  active.clear();
 }
 
 // 低清占位只铺图（不请求高清），给「前方 4–6 页」提前铺底
 function warmLq(el) {
+  // 已经加载完 / 正在排队的页面不再铺低清（避免高清成功后又被滚回来重新设上）
+  if (el.dataset.done === '1' || el.classList.contains('ok')) return;
   if (el.style.getPropertyValue('--lq')) return;
   const lq = el.dataset.lqip;
-  if (lq) el.style.setProperty('--lq', `url("${lq}")`);
+  if (lq) el.style.setProperty('--lq', cssUrl(lq));
+  if (ioLq) ioLq.unobserve(el);          // 每页只请求一次低清图
 }
 
+/* 高清图调度：并发 3 张，优先离当前页最近的；快速滑过、已远离的请求会被取消 */
+const REQ_MAX = 3;
+const qWait = new Set();      // 排队中的页面
+const active = new Map();     // 正在加载的页面 → Image
+
 function loadPage(el) {
-  if (el.dataset.done) return;
+  if (el.dataset.done === '1') return;
   el.dataset.done = '1';
+  qWait.add(el);
+  pumpPages();
+}
+
+function pumpPages() {
+  while (active.size < REQ_MAX && qWait.size) {
+    let best = null, bd = 1e9;
+    for (const el of qWait) {
+      const d = Math.abs(+el.dataset.n - curPage);
+      if (d < bd) { bd = d; best = el; }
+    }
+    qWait.delete(best);
+    startPage(best);
+  }
+}
+
+function dropFar() {
+  // 离当前页超过 8 页的：排队中的丢掉、加载中的中止，把带宽让给正在看的那页
+  for (const el of [...qWait]) {
+    if (Math.abs(+el.dataset.n - curPage) > 8) { qWait.delete(el); el.dataset.done = ''; }
+  }
+  for (const [el, im] of [...active]) {
+    if (Math.abs(+el.dataset.n - curPage) > 8) {
+      im.onload = null; im.onerror = null; im.src = '';
+      active.delete(el); el.dataset.done = '';
+    }
+  }
+  pumpPages();
+}
+
+function startPage(el) {
   const my = seq;
   const src = el.dataset.src;
   const fb = el.dataset.fb;
   const lq = el.dataset.lqip;
   const first = el.dataset.n === '1';
   const im = new Image();
-  imgs.add(im);
+  active.set(el, im);
   if (first && 'fetchPriority' in im) im.fetchPriority = 'high';
   let cur = src;
   const t0 = performance.now();
@@ -233,13 +304,13 @@ function loadPage(el) {
   if (lq && !el.style.getPropertyValue('--lq')) {
     lqTimer = setTimeout(() => {
       if (my !== seq || el.classList.contains('ok')) return;
-      el.style.setProperty('--lq', `url("${lq}")`);
+      el.style.setProperty('--lq', cssUrl(lq));
     }, 50);
     timers.add(lqTimer);
   }
   im.onload = () => {
     if (my !== seq) return;
-    imgs.delete(im);
+    active.delete(el);
     if (lqTimer) clearTimeout(lqTimer);
     // 第 1 页拿真实尺寸统一整篇比例；其余页比例已知
     if (first) {
@@ -247,12 +318,16 @@ function loadPage(el) {
       $('#view').querySelectorAll('.pg').forEach(x => { x.style.aspectRatio = ratio; });
       el.style.aspectRatio = ratio;
     }
-    el.style.backgroundImage = `url("${cur}")`;   // 用实际加载成功的地址（回退后也正确）
+    el.style.backgroundImage = cssUrl(cur);   // 用实际加载成功的地址（回退后也正确）
     el.classList.add('ok');
     // 极快加载（多半是缓存命中）→ 直接显示，不做渐变
     if (performance.now() - t0 < 120) el.classList.add('inst');
+    // 加载完就退出观察，别再触发低清
+    if (io) io.unobserve(el);
+    if (ioLq) ioLq.unobserve(el);
     // 原图显示后释放低清层，省内存
     timers.add(setTimeout(() => { if (my === seq) el.style.removeProperty('--lq'); }, 400));
+    pumpPages();
   };
   im.onerror = () => {
     if (my !== seq) return;
@@ -267,8 +342,9 @@ function loadPage(el) {
       }, 1000));
       return;
     }
-    imgs.delete(im);
+    active.delete(el);
     showErr(el);
+    pumpPages();
   };
   im.src = src;
 }
@@ -304,7 +380,7 @@ function showDoc(title, comp, urls, poster, lqipBase, fbBase) {
   const pgs = v.querySelectorAll('.pg');
   // 第一页用已缓存的封面当占位（AVIF 模式下就是同一张高清图）
   if (poster && pgs[0]) {
-    pgs[0].style.setProperty('--lq', `url("${poster}")`);
+    pgs[0].style.setProperty('--lq', cssUrl(poster));
   }
   if (io) { io.disconnect(); io = null; }
   if (ioLq) { ioLq.disconnect(); ioLq = null; }
@@ -355,6 +431,8 @@ $('#view').addEventListener('scroll', () => {
     if (cur !== curPage) {
       curPage = cur;
       $('#pageno').textContent = cur + ' / ' + total;
+      dropFar();          // 远离当前页的排队/加载中请求让路
+      pumpPages();        // 重新按「离当前页最近」排序
     }
     // 向下读 → 预取后 1–2 页；向上回看 → 预取前 1–2 页
     const top = v.scrollTop;
